@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.3.0"
+# version = "0.3.2"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -376,7 +376,7 @@ q.oninput=()=>{const s=q.value.toLowerCase();for(const t of document.querySelect
 w.oninput=()=>document.querySelector('.grid').style.setProperty('--w',w.value+'px');
 const plog=(t,event,fields)=>orca.postMessage({cmd:'log',host:t.dataset.host,event,fields:fields||{}});
 const tiles=[...document.querySelectorAll('.tile')];
-const LIVE_FPS=10, SNAP_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
+const LIVE_FPS=10, SNAP_S=10, STALL_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
 const isElegoo=u=>(u||'').includes(':3031/video');
 const bust=u=>u+(u.includes('?')?'&':'?')+'_r='+Date.now();
 const find=(b,x,y,from)=>{for(let i=from;i<b.length-1;i++)if(b[i]===x&&b[i+1]===y)return i;return -1;};
@@ -385,7 +385,7 @@ function dead(t){if(!t.classList.contains('dead')){t.classList.add('dead');plog(
 // Render path A: fetch the MJPEG stream and draw each JPEG on a canvas. WebKit's multipart <img> loader leaks a Mach port per
 // frame until macOS kills the tab (#9); createImageBitmap does not. Live tiles are capped at LIVE_FPS; a snapshot takes one frame and aborts.
 // ponytail: frames are found by FFD8..FFD9 scan instead of parsing part headers; a JPEG with an embedded EXIF thumbnail would truncate.
-async function pump(t,url,snap,ac){
+async function pump(t,url,snap,ac,arm){
   const r=await fetch(url,{signal:ac.signal,cache:'no-store'});
   if(!r.ok)throw new Error('http '+r.status);
   const rd=r.body.getReader(),cv=t.querySelector('canvas'),ctx=cv.getContext('2d');
@@ -398,16 +398,22 @@ async function pump(t,url,snap,ac){
       const now=performance.now();if(!snap&&now-last<1000/LIVE_FPS)continue;last=now;
       let bm;try{bm=await createImageBitmap(new Blob([jpg],{type:'image/jpeg'}));}catch(e){continue;}
       if(cv.width!==bm.width||cv.height!==bm.height){cv.width=bm.width;cv.height=bm.height;}
-      ctx.drawImage(bm,0,0);bm.close();live(t);
+      ctx.drawImage(bm,0,0);bm.close();live(t);arm();
       if(snap){ac.abort();return;}}
     if(buf.length>8e6)buf=new Uint8Array(0);}
 }
-async function run(t,snap){const img=t.querySelector('img'),ac=new AbortController();t._ac=ac;
-  for(;;){try{await pump(t,bust(t.dataset.src),snap,ac);if(!snap&&!ac.signal.aborted)dead(t);return;}
-    catch(e){if(ac.signal.aborted)return;
+// Stall watchdog: a camera that stops sending with the socket open (the U1 does this to starved clients) never ends the read,
+// so no frame for STALL_S aborts the fetch and reopens it. Mirrors the 15-minute <img> re-request (#6) for the canvas path.
+async function run(t,snap){const img=t.querySelector('img');
+  for(;;){const ac=new AbortController();t._ac=ac;let stall=null;
+    const arm=()=>{clearTimeout(stall);stall=setTimeout(()=>{ac.stalled=true;ac.abort();},STALL_S*1000);};
+    try{arm();await pump(t,bust(t.dataset.src),snap,ac,arm);if(!snap&&!ac.signal.aborted)dead(t);return;}
+    catch(e){if(ac.stalled){plog(t,'stream_stalled',{url:t.dataset.src});continue;}
+      if(ac.signal.aborted)return;
       if(e.name==='TypeError'&&!img.dataset.live){t.dataset.mode='img';t._fetchErr=String(e);return imgStart(t,snap);}
       if(t._alts.length&&!img.dataset.live){const next=t._alts.shift();plog(t,'stream_fallback',{from:t.dataset.src,to:next});t.dataset.src=next;continue;}
-      dead(t);return;}}}
+      dead(t);return;}
+    finally{clearTimeout(stall);}}}
 // Render path B: plain <img> MJPEG, used only when fetch is refused (fetch TypeError, then the image loads). If the image fails too the
 // mode is forgotten so the next attempt tries fetch again. Elegoo still counts a half-closed <img> socket, so Python cycles its video
 // (stream_reload) and we wait 2s. src is removed, not blanked: src='' fires error.
@@ -428,9 +434,9 @@ function want(t){if(!t.dataset.src||hidden||t._off||t.classList.contains('hidden
   if(t.classList.contains('full'))return 'live';const st=t.dataset.state;return st&&!ACTIVE.has(st)?'snap':'live';}
 function stop(t){clearTimeout(t._snapT);if(t._ac)t._ac.abort();t._ac=null;const img=t.querySelector('img');img.onerror=img.onload=null;img.removeAttribute('src');}
 function start(t){stop(t);t._sid=(t._sid||0)+1;const m=t.dataset.want=want(t);if(m==='off')return;
-  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:[t.dataset.src,...t._alts]});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
+  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
 const sync=t=>{if(want(t)!==t.dataset.want)start(t);};
-for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');}
+for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');t._urls=[t.dataset.src,...t._alts];}
 const observer=new IntersectionObserver(es=>{for(const e of es){e.target._off=!e.isIntersecting;sync(e.target);}},{rootMargin:'200px'});tiles.forEach(t=>observer.observe(t));
 document.addEventListener('visibilitychange',()=>{hidden=document.hidden;tiles.forEach(sync);});
 // Dead live tiles retry on the user interval; dead snapshot tiles retry on their own SNAP_S timer. <img> live tiles are re-requested
@@ -559,7 +565,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.3.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.3.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):

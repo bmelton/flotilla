@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+- Live tiles reopen a camera stream that goes silent for 10s with the socket still open (logged as `stream_stalled`); the Snapmaker U1 starves long-lived clients this way and the tile froze on its last frame
+
+## 0.3.1
+- Snapshots try every candidate URL again; a printer that was offline had its tile stuck on the last fallback URL and showed "no stream" after it came back
+
 ## 0.3.0
 Rendering rewrite. 0.2.5 to 0.2.7 were unreleased steps toward this.
 - Idle printers no longer hold a video stream: Python takes one JPEG snapshot every 10s and the page draws it on a canvas. Every tile is status-polled every 10s to tell idle from printing (#7)
