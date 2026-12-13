@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+- Extra cameras: the config page takes `Name = stream URL` lines for cameras that are not tied to a printer preset, such as a Bambu printer behind a go2rtc relay. These tiles are camera-only: no status polling and no print controls (#19, #20)
+- A print host that already carries a query string is used as the stream URL as-is instead of having a webcam path appended (#17)
+
 ## 0.3.2
 - Live tiles reopen a camera stream that goes silent for 10s with the socket still open (logged as `stream_stalled`); the Snapmaker U1 starves long-lived clients this way and the tile froze on its last frame
 

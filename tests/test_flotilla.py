@@ -84,10 +84,6 @@ class Log(unittest.TestCase):
         self.assertEqual((lines[0]["printer"], lines[0]["firmware"], lines[1]["event"]), ("P", "fw1", "plugin_loaded"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Snapshot(unittest.TestCase):
     def test_first_frame_from_mjpeg(self):
         import io
@@ -103,3 +99,34 @@ class Snapshot(unittest.TestCase):
                 f.snapshot(["http://bad/"])
         finally:
             f.urllib.request.urlopen = orig
+
+
+class Cameras(unittest.TestCase):
+    RELAY = "http://127.0.0.1:1984/api/stream.mjpeg?src=x2d"
+
+    def test_host_with_query_is_used_verbatim(self):  # #17
+        self.assertEqual(f.candidate_urls(self.RELAY, "moonraker"), [self.RELAY])
+        self.assertEqual(f.candidate_urls("http://h/printer1", "")[0], "http://h/printer1/webcam/?action=stream")  # subpath hosts unchanged
+
+    def test_old_config_gives_the_same_tiles(self):  # a 0.3.2 config has no _cameras key
+        printers = [{"name": "Q2", "print_host": "b", "host_type": ""}]
+        self.assertEqual(f.tiles(printers, {"Q2": "http://relay/x"}),
+                         [{"name": "Q2", "host": "b", "url": "http://relay/x", "alts": []}])
+
+    def test_extra_cameras(self):  # #19, #20
+        cfg = {f._CAMERAS: f"X2D = {self.RELAY}\n\nno url here\n = http://nameless/\n"}
+        self.assertEqual(f.cameras(cfg), [{"name": "X2D", "url": self.RELAY}])
+        t = f.tiles([{"name": "Q2", "print_host": "b", "host_type": ""}], cfg)
+        self.assertEqual(t[1], {"name": "X2D", "host": self.RELAY, "url": self.RELAY, "alts": [], "camera": True})
+        cam, printer = f.page_html(t[1:]), f.page_html(t[:1])
+        self.assertIn("data-camera='1'", cam)
+        self.assertIn("camera only", cam)
+        self.assertNotIn("E-Stop", cam)  # nothing to control
+        self.assertIn("E-Stop", printer)
+        self.assertNotIn("data-camera", printer)
+        self.assertIn("t.dataset.camera", f._JS)  # status polls skip camera tiles
+        self.assertIn(f'name="{f._CAMERAS}"', f.config_html([]))
+
+
+if __name__ == "__main__":
+    unittest.main()

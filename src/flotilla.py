@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.3.2"
+# version = "0.4.0"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -53,6 +53,8 @@ def base_url(print_host: str) -> str:
 def candidate_urls(print_host: str, host_type: str) -> list[str]:
     if not print_host:
         return []
+    if "?" in print_host:  # already a full stream URL, e.g. a go2rtc relay (#17)
+        return [base_url(print_host)]
     return [base_url(print_host) + path for path in _STREAM_PATH.get((host_type or "").lower(), _DEFAULT_PATH)]
 
 
@@ -86,12 +88,29 @@ def printers_from_bundle() -> list[dict]:
     return dedupe(out)
 
 
+_CAMERAS = "_cameras"  # ponytail: reserved key in the flat config; a preset with this exact name would collide
+
+
+def cameras(cfg: dict) -> list[dict]:
+    """Extra cameras not tied to a preset (#19): one 'Name = stream URL' per line."""
+    out = []
+    for line in (cfg.get(_CAMERAS) or "").splitlines():
+        name, _, url = (part.strip() for part in line.partition("="))
+        if name and url:
+            out.append({"name": name, "url": url})
+    return out
+
+
 def tiles(printers: list[dict], cfg: dict) -> list[dict]:
+    cams = cameras(cfg)
     _names.update({p["print_host"]: p["name"] for p in printers})
+    _names.update({c["url"]: c["name"] for c in cams})
     out = []
     for p in printers:
         urls = [u] if (u := (cfg.get(p["name"]) or "").strip()) else candidate_urls(p["print_host"], p["host_type"])
         out.append({"name": p["name"], "host": p["print_host"], "url": urls[0] if urls else "", "alts": urls[1:]})
+    # Camera tiles have no printer behind them: the URL doubles as the tile's id and the page never status-polls them (#20).
+    out += [{"name": c["name"], "host": c["url"], "url": c["url"], "alts": [], "camera": True} for c in cams]
     return out
 
 
@@ -455,11 +474,11 @@ const unfull=()=>{document.querySelectorAll('.tile.full').forEach(t=>t.classList
 const fmt=s=>s==null?'?':(s>=3600?Math.floor(s/3600)+'h':'')+Math.floor(s%3600/60)+'m';
 let timer=null, cur=null;
 const send=m=>orca.postMessage(m);
-function poll(){if(cur)send({cmd:'status',host:cur.dataset.host});}
+function poll(){if(cur&&!cur.dataset.camera)send({cmd:'status',host:cur.dataset.host});}
 function watch(t){cur=t;clearInterval(timer);if(t){poll();timer=setInterval(poll,3000);}}
 // Every tile is polled every 10s so idle printers can drop to snapshots. ponytail: a printer that answers with an error (unsupported,
 // offline) is retried every 30th tick, 5 minutes, to keep status_failed out of the log.
-function pollAll(){for(const t of tiles){if(t===cur)continue;if(t._stErr&&(++t._stErr%30))continue;send({cmd:'status',host:t.dataset.host});}}
+function pollAll(){for(const t of tiles){if(t===cur||t.dataset.camera)continue;if(t._stErr&&(++t._stErr%30))continue;send({cmd:'status',host:t.dataset.host});}}
 setInterval(pollAll,10000);pollAll();
 for(const t of document.querySelectorAll('.tile')){t.onclick=e=>{if(e.target.closest('.hud'))return;if(t.querySelector('.hud').dataset.state==='confirm'){disarm(t);return;}const was=t.classList.contains('full');unfull();if(!was){t.classList.add('full');watch(t);sync(t);}else watch(null);};}
 const QUESTION={pause:['Pause this print?','Yes, pause'],resume:['Resume this print?','Yes, resume'],cancel:['Cancel this print?','Yes, cancel'],estop:['Emergency stop?','Yes, stop']};
@@ -494,16 +513,19 @@ orca.onMessage(m=>{
 """
 
 
+_PRINT_BUTTONS = ("<button data-cmd='pause' data-confirm='1' disabled>⏸ Pause</button><button data-cmd='cancel' data-confirm='1' disabled>⏹ Cancel</button>"
+                  "<button class='estop' data-cmd='estop' data-confirm='1'>⚠ E-Stop</button>")
+
+
 def page_html(items: list[dict]) -> str:
     if not items:
-        body = "<p style='padding:24px'>No printer presets have a print host set.</p>"
+        body = "<p style='padding:24px'>No printer presets have a print host set. Extra cameras can be added on the plugin's config page.</p>"
     else:
         body = "".join(
-            f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'>"
+            f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'{" data-camera='1'" if t.get('camera') else ''}>"
             f"<img data-src='{html.escape(t['url'])}' data-alts='{html.escape(json.dumps(t.get('alts', [])))}' alt=''><canvas></canvas><div class='cap'>{html.escape(t['name'])}</div>"
-            f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · connecting…</span>"
-            f"<div class='row actions'><button data-cmd='pause' data-confirm='1' disabled>⏸ Pause</button><button data-cmd='cancel' data-confirm='1' disabled>⏹ Cancel</button>"
-            f"<button class='estop' data-cmd='estop' data-confirm='1'>⚠ E-Stop</button><button data-cmd='open'>↗ Open in browser</button></div>"
+            f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · {'camera only' if t.get('camera') else 'connecting…'}</span>"
+            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}<button data-cmd='open'>↗ Open in browser</button></div>"
             f"<div class='row confirm' hidden><span class='q'></span><button class='yes'></button><button class='no'>No</button></div></div></div>"
             for t in items)
         body = f"<div class='grid'>{body}</div>"
@@ -525,9 +547,10 @@ def config_html(printers: list[dict]) -> str:
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 body{{font:14px var(--orca-font,system-ui);color:var(--orca-fg);background:var(--orca-bg);padding:12px}}
 label{{display:block;margin-bottom:10px}} label span{{display:block;font-weight:600;margin-bottom:3px}}
-input{{width:100%;box-sizing:border-box;padding:6px 8px;background:transparent;color:inherit;border:1px solid var(--orca-border,#444);border-radius:6px}}
+input,textarea{{width:100%;box-sizing:border-box;padding:6px 8px;background:transparent;color:inherit;border:1px solid var(--orca-border,#444);border-radius:6px}}
 </style></head><body><p>Camera stream URL per printer. Leave empty to use the placeholder default.</p>
-<form id="f">{rows}<button type="submit">Save</button></form><script>
+<form id="f">{rows}<label><span>Extra cameras</span>
+<textarea name="{_CAMERAS}" rows="4" placeholder="One per line: Name = stream URL&#10;Bambu X2D = http://127.0.0.1:1984/api/stream.mjpeg?src=x2d"></textarea></label><button type="submit">Save</button></form><script>
 const f=document.getElementById('f');
 orca.onConfig(cfg=>{{for(const el of f.elements)if(el.name)el.value=cfg[el.name]||'';}});
 f.addEventListener('submit',e=>{{e.preventDefault();const cfg={{}};for(const el of f.elements)if(el.name)cfg[el.name]=el.value.trim();orca.saveConfig(cfg);}});
@@ -565,7 +588,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.3.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.4.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):
