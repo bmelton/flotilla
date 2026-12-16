@@ -128,5 +128,27 @@ class Cameras(unittest.TestCase):
         self.assertIn(f'name="{f._CAMERAS}"', f.config_html([]))
 
 
+class Bambu(unittest.TestCase):
+    def test_frame_parser(self):
+        import io, struct
+        jpg = b"\xff\xd8body\xff\xd9"
+        read = io.BytesIO(struct.pack("<IIII", len(jpg), 0, 1, 0) + jpg + b"next").read
+        self.assertEqual(f.bambu_read_frame(read), jpg)
+        with self.assertRaises(ValueError):
+            f.bambu_read_frame(io.BytesIO(struct.pack("<IIII", 4, 0, 0, 0) + b"nope").read)
+
+    def test_access_code_kept_out_of_log(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        old = f.log_path
+        f.log_path = lambda: d / "flotilla.log"
+        try:
+            f.log("snap_failed", "bambu://12345678@10.0.0.5", url="bambu://12345678@10.0.0.5")
+            text = f.log_path().read_text()
+        finally:
+            f.log_path = old
+        self.assertNotIn("12345678", text)
+        self.assertIn("bambu://***@10.0.0.5", text)
+
+
 if __name__ == "__main__":
     unittest.main()
