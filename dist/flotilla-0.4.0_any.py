@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.3.0"
+# version = "0.4.0"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -53,6 +53,8 @@ def base_url(print_host: str) -> str:
 def candidate_urls(print_host: str, host_type: str) -> list[str]:
     if not print_host:
         return []
+    if "?" in print_host:  # already a full stream URL, e.g. a go2rtc relay (#17)
+        return [base_url(print_host)]
     return [base_url(print_host) + path for path in _STREAM_PATH.get((host_type or "").lower(), _DEFAULT_PATH)]
 
 
@@ -86,12 +88,29 @@ def printers_from_bundle() -> list[dict]:
     return dedupe(out)
 
 
+_CAMERAS = "_cameras"  # ponytail: reserved key in the flat config; a preset with this exact name would collide
+
+
+def cameras(cfg: dict) -> list[dict]:
+    """Extra cameras not tied to a preset (#19): one 'Name = stream URL' per line."""
+    out = []
+    for line in (cfg.get(_CAMERAS) or "").splitlines():
+        name, _, url = (part.strip() for part in line.partition("="))
+        if name and url:
+            out.append({"name": name, "url": url})
+    return out
+
+
 def tiles(printers: list[dict], cfg: dict) -> list[dict]:
+    cams = cameras(cfg)
     _names.update({p["print_host"]: p["name"] for p in printers})
+    _names.update({c["url"]: c["name"] for c in cams})
     out = []
     for p in printers:
         urls = [u] if (u := (cfg.get(p["name"]) or "").strip()) else candidate_urls(p["print_host"], p["host_type"])
         out.append({"name": p["name"], "host": p["print_host"], "url": urls[0] if urls else "", "alts": urls[1:]})
+    # Camera tiles have no printer behind them: the URL doubles as the tile's id and the page never status-polls them (#20).
+    out += [{"name": c["name"], "host": c["url"], "url": c["url"], "alts": [], "camera": True} for c in cams]
     return out
 
 
@@ -376,7 +395,7 @@ q.oninput=()=>{const s=q.value.toLowerCase();for(const t of document.querySelect
 w.oninput=()=>document.querySelector('.grid').style.setProperty('--w',w.value+'px');
 const plog=(t,event,fields)=>orca.postMessage({cmd:'log',host:t.dataset.host,event,fields:fields||{}});
 const tiles=[...document.querySelectorAll('.tile')];
-const LIVE_FPS=10, SNAP_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
+const LIVE_FPS=10, SNAP_S=10, STALL_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
 const isElegoo=u=>(u||'').includes(':3031/video');
 const bust=u=>u+(u.includes('?')?'&':'?')+'_r='+Date.now();
 const find=(b,x,y,from)=>{for(let i=from;i<b.length-1;i++)if(b[i]===x&&b[i+1]===y)return i;return -1;};
@@ -385,7 +404,7 @@ function dead(t){if(!t.classList.contains('dead')){t.classList.add('dead');plog(
 // Render path A: fetch the MJPEG stream and draw each JPEG on a canvas. WebKit's multipart <img> loader leaks a Mach port per
 // frame until macOS kills the tab (#9); createImageBitmap does not. Live tiles are capped at LIVE_FPS; a snapshot takes one frame and aborts.
 // ponytail: frames are found by FFD8..FFD9 scan instead of parsing part headers; a JPEG with an embedded EXIF thumbnail would truncate.
-async function pump(t,url,snap,ac){
+async function pump(t,url,snap,ac,arm){
   const r=await fetch(url,{signal:ac.signal,cache:'no-store'});
   if(!r.ok)throw new Error('http '+r.status);
   const rd=r.body.getReader(),cv=t.querySelector('canvas'),ctx=cv.getContext('2d');
@@ -398,16 +417,22 @@ async function pump(t,url,snap,ac){
       const now=performance.now();if(!snap&&now-last<1000/LIVE_FPS)continue;last=now;
       let bm;try{bm=await createImageBitmap(new Blob([jpg],{type:'image/jpeg'}));}catch(e){continue;}
       if(cv.width!==bm.width||cv.height!==bm.height){cv.width=bm.width;cv.height=bm.height;}
-      ctx.drawImage(bm,0,0);bm.close();live(t);
+      ctx.drawImage(bm,0,0);bm.close();live(t);arm();
       if(snap){ac.abort();return;}}
     if(buf.length>8e6)buf=new Uint8Array(0);}
 }
-async function run(t,snap){const img=t.querySelector('img'),ac=new AbortController();t._ac=ac;
-  for(;;){try{await pump(t,bust(t.dataset.src),snap,ac);if(!snap&&!ac.signal.aborted)dead(t);return;}
-    catch(e){if(ac.signal.aborted)return;
+// Stall watchdog: a camera that stops sending with the socket open (the U1 does this to starved clients) never ends the read,
+// so no frame for STALL_S aborts the fetch and reopens it. Mirrors the 15-minute <img> re-request (#6) for the canvas path.
+async function run(t,snap){const img=t.querySelector('img');
+  for(;;){const ac=new AbortController();t._ac=ac;let stall=null;
+    const arm=()=>{clearTimeout(stall);stall=setTimeout(()=>{ac.stalled=true;ac.abort();},STALL_S*1000);};
+    try{arm();await pump(t,bust(t.dataset.src),snap,ac,arm);if(!snap&&!ac.signal.aborted)dead(t);return;}
+    catch(e){if(ac.stalled){plog(t,'stream_stalled',{url:t.dataset.src});continue;}
+      if(ac.signal.aborted)return;
       if(e.name==='TypeError'&&!img.dataset.live){t.dataset.mode='img';t._fetchErr=String(e);return imgStart(t,snap);}
       if(t._alts.length&&!img.dataset.live){const next=t._alts.shift();plog(t,'stream_fallback',{from:t.dataset.src,to:next});t.dataset.src=next;continue;}
-      dead(t);return;}}}
+      dead(t);return;}
+    finally{clearTimeout(stall);}}}
 // Render path B: plain <img> MJPEG, used only when fetch is refused (fetch TypeError, then the image loads). If the image fails too the
 // mode is forgotten so the next attempt tries fetch again. Elegoo still counts a half-closed <img> socket, so Python cycles its video
 // (stream_reload) and we wait 2s. src is removed, not blanked: src='' fires error.
@@ -428,9 +453,9 @@ function want(t){if(!t.dataset.src||hidden||t._off||t.classList.contains('hidden
   if(t.classList.contains('full'))return 'live';const st=t.dataset.state;return st&&!ACTIVE.has(st)?'snap':'live';}
 function stop(t){clearTimeout(t._snapT);if(t._ac)t._ac.abort();t._ac=null;const img=t.querySelector('img');img.onerror=img.onload=null;img.removeAttribute('src');}
 function start(t){stop(t);t._sid=(t._sid||0)+1;const m=t.dataset.want=want(t);if(m==='off')return;
-  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:[t.dataset.src,...t._alts]});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
+  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
 const sync=t=>{if(want(t)!==t.dataset.want)start(t);};
-for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');}
+for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');t._urls=[t.dataset.src,...t._alts];}
 const observer=new IntersectionObserver(es=>{for(const e of es){e.target._off=!e.isIntersecting;sync(e.target);}},{rootMargin:'200px'});tiles.forEach(t=>observer.observe(t));
 document.addEventListener('visibilitychange',()=>{hidden=document.hidden;tiles.forEach(sync);});
 // Dead live tiles retry on the user interval; dead snapshot tiles retry on their own SNAP_S timer. <img> live tiles are re-requested
@@ -449,11 +474,11 @@ const unfull=()=>{document.querySelectorAll('.tile.full').forEach(t=>t.classList
 const fmt=s=>s==null?'?':(s>=3600?Math.floor(s/3600)+'h':'')+Math.floor(s%3600/60)+'m';
 let timer=null, cur=null;
 const send=m=>orca.postMessage(m);
-function poll(){if(cur)send({cmd:'status',host:cur.dataset.host});}
+function poll(){if(cur&&!cur.dataset.camera)send({cmd:'status',host:cur.dataset.host});}
 function watch(t){cur=t;clearInterval(timer);if(t){poll();timer=setInterval(poll,3000);}}
 // Every tile is polled every 10s so idle printers can drop to snapshots. ponytail: a printer that answers with an error (unsupported,
 // offline) is retried every 30th tick, 5 minutes, to keep status_failed out of the log.
-function pollAll(){for(const t of tiles){if(t===cur)continue;if(t._stErr&&(++t._stErr%30))continue;send({cmd:'status',host:t.dataset.host});}}
+function pollAll(){for(const t of tiles){if(t===cur||t.dataset.camera)continue;if(t._stErr&&(++t._stErr%30))continue;send({cmd:'status',host:t.dataset.host});}}
 setInterval(pollAll,10000);pollAll();
 for(const t of document.querySelectorAll('.tile')){t.onclick=e=>{if(e.target.closest('.hud'))return;if(t.querySelector('.hud').dataset.state==='confirm'){disarm(t);return;}const was=t.classList.contains('full');unfull();if(!was){t.classList.add('full');watch(t);sync(t);}else watch(null);};}
 const QUESTION={pause:['Pause this print?','Yes, pause'],resume:['Resume this print?','Yes, resume'],cancel:['Cancel this print?','Yes, cancel'],estop:['Emergency stop?','Yes, stop']};
@@ -488,16 +513,19 @@ orca.onMessage(m=>{
 """
 
 
+_PRINT_BUTTONS = ("<button data-cmd='pause' data-confirm='1' disabled>⏸ Pause</button><button data-cmd='cancel' data-confirm='1' disabled>⏹ Cancel</button>"
+                  "<button class='estop' data-cmd='estop' data-confirm='1'>⚠ E-Stop</button>")
+
+
 def page_html(items: list[dict]) -> str:
     if not items:
-        body = "<p style='padding:24px'>No printer presets have a print host set.</p>"
+        body = "<p style='padding:24px'>No printer presets have a print host set. Extra cameras can be added on the plugin's config page.</p>"
     else:
         body = "".join(
-            f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'>"
+            f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'{" data-camera='1'" if t.get('camera') else ''}>"
             f"<img data-src='{html.escape(t['url'])}' data-alts='{html.escape(json.dumps(t.get('alts', [])))}' alt=''><canvas></canvas><div class='cap'>{html.escape(t['name'])}</div>"
-            f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · connecting…</span>"
-            f"<div class='row actions'><button data-cmd='pause' data-confirm='1' disabled>⏸ Pause</button><button data-cmd='cancel' data-confirm='1' disabled>⏹ Cancel</button>"
-            f"<button class='estop' data-cmd='estop' data-confirm='1'>⚠ E-Stop</button><button data-cmd='open'>↗ Open in browser</button></div>"
+            f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · {'camera only' if t.get('camera') else 'connecting…'}</span>"
+            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}<button data-cmd='open'>↗ Open in browser</button></div>"
             f"<div class='row confirm' hidden><span class='q'></span><button class='yes'></button><button class='no'>No</button></div></div></div>"
             for t in items)
         body = f"<div class='grid'>{body}</div>"
@@ -519,9 +547,10 @@ def config_html(printers: list[dict]) -> str:
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 body{{font:14px var(--orca-font,system-ui);color:var(--orca-fg);background:var(--orca-bg);padding:12px}}
 label{{display:block;margin-bottom:10px}} label span{{display:block;font-weight:600;margin-bottom:3px}}
-input{{width:100%;box-sizing:border-box;padding:6px 8px;background:transparent;color:inherit;border:1px solid var(--orca-border,#444);border-radius:6px}}
+input,textarea{{width:100%;box-sizing:border-box;padding:6px 8px;background:transparent;color:inherit;border:1px solid var(--orca-border,#444);border-radius:6px}}
 </style></head><body><p>Camera stream URL per printer. Leave empty to use the placeholder default.</p>
-<form id="f">{rows}<button type="submit">Save</button></form><script>
+<form id="f">{rows}<label><span>Extra cameras</span>
+<textarea name="{_CAMERAS}" rows="4" placeholder="One per line: Name = stream URL&#10;Bambu X2D = http://127.0.0.1:1984/api/stream.mjpeg?src=x2d"></textarea></label><button type="submit">Save</button></form><script>
 const f=document.getElementById('f');
 orca.onConfig(cfg=>{{for(const el of f.elements)if(el.name)el.value=cfg[el.name]||'';}});
 f.addEventListener('submit',e=>{{e.preventDefault();const cfg={{}};for(const el of f.elements)if(el.name)cfg[el.name]=el.value.trim();orca.saveConfig(cfg);}});
@@ -559,7 +588,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.3.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.4.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):

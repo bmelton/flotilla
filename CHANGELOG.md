@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.2
+- Only one status request per printer is in flight at a time. A zoomed tile polls every 3s, and a slow printer (the Snapmaker U1 can take 4-8s) piled up requests that starved its camera into a stutter (#22)
+
+## 0.4.1
+- Docs: Snapmaker U1 setup guide (#23) and Bambu Lab guide
+
+## 0.4.0
+- Extra cameras: the config page takes `Name = stream URL` lines for cameras that are not tied to a printer preset, such as a Bambu printer behind a go2rtc relay. These tiles are camera-only: no status polling and no print controls (#19, #20)
+- A print host that already carries a query string is used as the stream URL as-is instead of having a webcam path appended (#17)
+
+## 0.3.2
+- Live tiles reopen a camera stream that goes silent for 10s with the socket still open (logged as `stream_stalled`); the Snapmaker U1 starves long-lived clients this way and the tile froze on its last frame
+
+## 0.3.1
+- Snapshots try every candidate URL again; a printer that was offline had its tile stuck on the last fallback URL and showed "no stream" after it came back
+
 ## 0.3.0
 Rendering rewrite. 0.2.5 to 0.2.7 were unreleased steps toward this.
 - Idle printers no longer hold a video stream: Python takes one JPEG snapshot every 10s and the page draws it on a canvas. Every tile is status-polled every 10s to tell idle from printing (#7)
