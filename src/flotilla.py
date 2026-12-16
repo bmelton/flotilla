@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.4.2"
+# version = "0.4.3"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -20,11 +20,14 @@ import html
 import json
 import os
 import platform
+import re
 import socket
+import ssl
 import sys
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 
@@ -117,6 +120,7 @@ def tiles(printers: list[dict], cfg: dict) -> list[dict]:
 # --- logging: one JSON-lines file, flotilla.log in the plugin's storage dir -----------
 _LOG_MAX = 2_000_000  # bytes; rotate to flotilla.log.1
 _log_lock = threading.Lock()
+_BAMBU_CODE = re.compile(r"(bambu://)[^@\s\"]*@")  # access codes never reach the log; people post it in issues
 _names: dict[str, str] = {}       # host -> preset name
 _firmware: dict[str, str] = {}    # host -> firmware string, learned on first status
 
@@ -143,7 +147,7 @@ def log(event: str, host: str = "", level: str = "info", **fields) -> None:
             if p.exists() and p.stat().st_size > _LOG_MAX:
                 p.replace(p.with_suffix(".log.1"))
             with p.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
+                f.write(_BAMBU_CODE.sub(r"\1***@", json.dumps(rec, default=str)) + "\n")
     except Exception:
         pass  # logging must never break the plugin
 
@@ -267,12 +271,50 @@ def sdcp_enable_video(host: str) -> None:
         log("video_enable_failed", host, level="warn", ms=int((time.time() - t0) * 1000), error=f"{e.__class__.__name__}: {e}")
 
 
+def bambu_read_frame(recv) -> bytes:
+    """One frame of the A1/P1 camera feed: a 16-byte header whose first 4 bytes are the little-endian payload size, then a JPEG.
+    recv(n) must return exactly n bytes."""
+    size = struct.unpack_from("<I", recv(16))[0]
+    if not 0 < size < 4_000_000:
+        raise ValueError(f"bad frame size {size}")
+    jpg = recv(size)
+    if not (jpg.startswith(b"\xff\xd8") and jpg.endswith(b"\xff\xd9")):
+        raise ValueError("frame is not a JPEG")
+    return jpg
+
+
+def bambu_frame(url: str, timeout: float = 5) -> bytes:
+    """One JPEG from a Bambu A1/P1 camera, url = bambu://ACCESS_CODE@PRINTER_IP (#24). TLS on port 6000 with a self-signed
+    cert, one 80-byte auth packet (user bblp, the access code as password), then frames. ponytail: a fresh connection per
+    frame, which is what the snapshot path wants; hold the socket open if a zoomed tile at one frame per 2s is not enough."""
+    u = urllib.parse.urlsplit(url)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((u.hostname, u.port or 6000), timeout=timeout) as raw, \
+            ctx.wrap_socket(raw, server_hostname=u.hostname) as s:
+        s.sendall(struct.pack("<IIII", 0x40, 0x3000, 0, 0) + b"bblp".ljust(32, b"\0")
+                  + urllib.parse.unquote(u.username or "").encode().ljust(32, b"\0"))
+
+        def recv(n: int) -> bytes:
+            buf = b""
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionError("printer closed the camera socket (wrong access code?)")
+                buf += chunk
+            return buf
+        return bambu_read_frame(recv)
+
+
 def snapshot(urls: list[str], timeout: float = 5) -> tuple[str, bytes]:
     """One JPEG from the first URL that yields one (MJPEG stream or plain JPEG): read until FFD8..FFD9, close.
     Idle tiles use this every few seconds instead of holding a stream open, so WebKit never decodes them (#7, #9)."""
     err: Exception = ValueError("no urls")
     for url in urls:
         try:
+            if url.startswith("bambu://"):
+                return url, bambu_frame(url, timeout)
             with urllib.request.urlopen(url, timeout=timeout) as r:
                 buf = b""
                 while len(buf) < 4_000_000:
@@ -398,6 +440,8 @@ const plog=(t,event,fields)=>orca.postMessage({cmd:'log',host:t.dataset.host,eve
 const tiles=[...document.querySelectorAll('.tile')];
 const LIVE_FPS=10, SNAP_S=10, STALL_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
 const isElegoo=u=>(u||'').includes(':3031/video');
+// Bambu A1/P1 (#24): Python reads the camera's own frame feed, so these tiles only ever take the snapshot path.
+const isBambu=u=>(u||'').startsWith('bambu://');
 const bust=u=>u+(u.includes('?')?'&':'?')+'_r='+Date.now();
 const find=(b,x,y,from)=>{for(let i=from;i<b.length-1;i++)if(b[i]===x&&b[i+1]===y)return i;return -1;};
 function live(t){t.querySelector('img').dataset.live='1';if(t.classList.contains('dead')){t.classList.remove('dead');plog(t,'stream_recovered');}}
@@ -451,10 +495,11 @@ const openStream=(t,snap)=>(fetchBlocked||t.dataset.mode==='img')?imgStart(t,sna
 // busy (or its state is unknown); otherwise one snapshot every SNAP_S. Idle printers do not need video, but we keep tabs on them.
 let hidden=false;
 function want(t){if(!t.dataset.src||hidden||t._off||t.classList.contains('hidden'))return 'off';
+  if(isBambu(t.dataset.src))return t.classList.contains('full')?'fast':'snap';
   if(t.classList.contains('full'))return 'live';const st=t.dataset.state;return st&&!ACTIVE.has(st)?'snap':'live';}
 function stop(t){clearTimeout(t._snapT);if(t._ac)t._ac.abort();t._ac=null;const img=t.querySelector('img');img.onerror=img.onload=null;img.removeAttribute('src');}
 function start(t){stop(t);t._sid=(t._sid||0)+1;const m=t.dataset.want=want(t);if(m==='off')return;
-  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
+  if(m==='snap'||m==='fast'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,(m==='fast'?2:SNAP_S)*1000);};snap();}else openStream(t,false);}
 const sync=t=>{if(want(t)!==t.dataset.want)start(t);};
 for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');t._urls=[t.dataset.src,...t._alts];}
 const observer=new IntersectionObserver(es=>{for(const e of es){e.target._off=!e.isIntersecting;sync(e.target);}},{rootMargin:'200px'});tiles.forEach(t=>observer.observe(t));
@@ -526,7 +571,7 @@ def page_html(items: list[dict]) -> str:
             f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'{" data-camera='1'" if t.get('camera') else ''}>"
             f"<img data-src='{html.escape(t['url'])}' data-alts='{html.escape(json.dumps(t.get('alts', [])))}' alt=''><canvas></canvas><div class='cap'>{html.escape(t['name'])}</div>"
             f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · {'camera only' if t.get('camera') else 'connecting…'}</span>"
-            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}<button data-cmd='open'>↗ Open in browser</button></div>"
+            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}{'' if t['url'].startswith('bambu://') else "<button data-cmd='open'>↗ Open in browser</button>"}</div>"
             f"<div class='row confirm' hidden><span class='q'></span><button class='yes'></button><button class='no'>No</button></div></div></div>"
             for t in items)
         body = f"<div class='grid'>{body}</div>"
@@ -589,7 +634,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.4.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.4.3", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):

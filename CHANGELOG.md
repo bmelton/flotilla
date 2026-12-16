@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.3
+- Bambu A1 and P1 cameras without a relay: an Extra cameras line `Name = bambu://ACCESS_CODE@PRINTER_IP` reads JPEG frames from the printer's port 6000 feed. Snapshot path only: every 10s in the grid, every 2s zoomed. Access codes are masked in the log. Untested on real hardware (#24)
+
 ## 0.4.2
 - Only one status request per printer is in flight at a time. A zoomed tile polls every 3s, and a slow printer (the Snapmaker U1 can take 4-8s) piled up requests that starved its camera into a stutter (#22)
 
