@@ -18,7 +18,7 @@ Download `src/flotilla.py`, then in OrcaSlicer: Plugins → **Install local plug
 - One tile per printer preset that has a `print_host` (deduped by host). Search box and tile-size slider.
 - Click a tile to fill the tab. The HUD shows state, file, progress, time, and temperatures, with Pause/Resume, Cancel, E-Stop (each behind a confirm), and Open in browser.
 - Supported control protocols, auto-detected per host: **Moonraker** (Klipper: Sovol, Qidi, Mainsail/Fluidd setups) and **Elegoo SDCP** (Centauri Carbon). Others get camera only.
-- Camera URL is guessed from `host_type` (`/webcam/?action=stream` for Moonraker and OctoPrint, `:3031/video` for Elegoo, `/webcam/snapshot` for PrusaLink) and can be overridden per printer in the plugin's config page. Bambu printers have no HTTP stream; point a [go2rtc](https://github.com/AlexxIT/go2rtc) relay at them and add its MJPEG URL under **Extra cameras** on the config page (`Name = URL`, one per line).
+- Camera URL is guessed from `host_type` (`/webcam/?action=stream` for Moonraker and OctoPrint, `:3031/video` for Elegoo, `/webcam/snapshot` for PrusaLink) and can be overridden per printer in the plugin's config page. Bambu printers have no HTTP stream; point a [go2rtc](https://github.com/AlexxIT/go2rtc) relay at them and add its MJPEG URL under **Extra cameras** on the config page (`Name = URL`, one per line). See [docs/bambu.md](docs/bambu.md).
 - Dead tiles retry on the **Auto-retry** interval in the tab bar (default on, 1 minute). Keep it at 1 minute or more for Elegoo printers: the Centauri Carbon camera allows only a few viewers and answers `too many client` when saturated, so hammering it every second does not help.
 - Live tiles re-request their stream every 15 minutes, and clicking a tile reloads it. Both close the old connection before opening the new one.
 
@@ -31,7 +31,7 @@ What we expect, by printer type:
 | Type | Examples | Camera | Status and controls |
 |---|---|---|---|
 | Klipper with Moonraker | Voron, Sovol, Qidi, Creality with Mainsail/Fluidd | Should work | Should work |
-| Klipper-derived with vendor firmware | Elegoo Centauri Carbon, Creality K1/K2, Qidi stock, Snapmaker, Anycubic Kobra | Depends on the vendor | Elegoo works; others unknown |
+| Klipper-derived with vendor firmware | Elegoo Centauri Carbon, Creality K1/K2, Qidi stock, Snapmaker, Anycubic Kobra | Depends on the vendor; Snapmaker U1 needs [some setup](docs/snapmaker-u1.md) | Elegoo and Snapmaker U1 (PAXX) work; others unknown |
 | Not Klipper | Bambu Lab, Prusa (PrusaLink), OctoPrint, Flashforge | Bambu: no, their stream is proprietary. Others: unknown | Not implemented |
 
 Bambu Lab is the big open question. Orca has its own Bambu network module and there is an open reimplementation of it; whether either can feed a plugin like this is unknown, and so is whether it should be expected to. If you have Bambu printers and ideas, open an issue.

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.1
+- Docs: Snapmaker U1 setup guide (#23) and Bambu Lab guide
+
 ## 0.4.0
 - Extra cameras: the config page takes `Name = stream URL` lines for cameras that are not tied to a printer preset, such as a Bambu printer behind a go2rtc relay. These tiles are camera-only: no status polling and no print controls (#19, #20)
 - A print host that already carries a query string is used as the stream URL as-is instead of having a webcam path appended (#17)
