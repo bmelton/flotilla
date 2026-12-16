@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.4.1"
+# version = "0.4.2"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -339,6 +339,7 @@ def sdcp(host: str, cmd: str) -> dict:
 
 
 _proto: dict[str, object] = {}  # host -> client fn that last worked
+_status_busy: set[str] = set()  # hosts with a status request in flight
 
 
 def control(host: str, cmd: str) -> dict:
@@ -588,7 +589,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.4.1", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.4.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):
@@ -633,11 +634,20 @@ if orca is not None:
                                 sdcp_enable_video(host)
                     threading.Thread(target=snap, daemon=True).start()
                     return
+                # A slow printer (the U1 can take 4-8s) gets a status request every 3s while zoomed; letting them stack up starves
+                # its camera. ponytail: drop a status request while one is in flight for that host; commands always go through.
+                if cmd == "status":
+                    if host in _status_busy:
+                        return
+                    _status_busy.add(host)
                 def work():
                     try:
                         self.post_message(control(host, cmd))
                     except Exception as e:
                         self.post_message({"type": "error", "host": host, "message": f"unsupported or offline ({e.__class__.__name__})"})
+                    finally:
+                        if cmd == "status":
+                            _status_busy.discard(host)
                 # on_message runs on the UI thread; a dead host would freeze Orca for the timeout.
                 try:
                     threading.Thread(target=work, daemon=True).start()
