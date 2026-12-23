@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+- List mode can flow right instead of down: rows fill top to bottom, then start a new column, and the list scrolls sideways. The choice is remembered
+
+## 0.5.1
+- The tile size slider is remembered across Orca restarts, like the List/Grid choice and the retry settings (#29)
+
 ## 0.5.0
 - List mode: a List/Grid button swaps the camera grid for one row per printer with model, host, state, progress, time left, job name, nozzle/bed/chamber temperatures, and Pause/Cancel. Cameras are off in the list; click a row for the fullscreen view. The choice is remembered (#4)
 - A printer that misses a status poll is retried every 10s for a minute before backing off to every 5 minutes
