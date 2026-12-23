@@ -5,7 +5,7 @@ Flotilla can show a Bambu camera in a tile, with some setup. You get the camera 
 | Series | Status |
 |---|---|
 | X-series (X2D reported working; X1 and X1C use the same kind of feed) | Works through a go2rtc relay, described below |
-| A1, A1 mini, P1P, P1S | Not supported yet, see [#24](https://github.com/bmelton/flotilla/issues/24) |
+| A1, A1 mini, P1P, P1S | Built in from 0.4.3, no relay, see [A1 and P1](#a1-and-p1) below. Untested on real hardware yet |
 
 Needs Flotilla 0.4.0 or later.
 
@@ -81,6 +81,21 @@ The part before `=` is the tile's name. Reopen the Flotilla tab: the tile stream
 - **Nothing at the URL in a browser:** the problem is on the go2rtc side. Its window prints the reason; the usual ones are a wrong access code or IP, LAN liveview being off, or ffmpeg not being found.
 - **Works in a browser but the tile says "no stream":** check the line in Extra cameras for typos, then click **Log** in the Flotilla tab and look for `stream_dead`.
 - **The line is gone after restarting Orca:** that is [#18](https://github.com/bmelton/flotilla/issues/18). Please add your Orca version and OS to the issue.
+
+## A1 and P1
+
+These printers send plain JPEG frames rather than video, so Flotilla reads the camera itself (#24). You don't need go2rtc.
+
+1. On the printer, note its IP address and access code from the network screen. If the camera does not show up, turn on LAN liveview there too.
+2. Add a line under **Extra cameras** on Flotilla's config page, then save:
+
+   ```
+   A1 = bambu://ACCESS_CODE@PRINTER_IP
+   ```
+
+The tile updates every 10 seconds in the grid and every 2 seconds when zoomed. The camera itself sends only about one frame a second. The access code is stored in plain text in Flotilla's config; Flotilla's log shows it as `***`.
+
+This has only been tested against a simulated printer. If you have an A1 or P1, please report whether it works in [#24](https://github.com/bmelton/flotilla/issues/24), with your log attached. A `snap_failed` entry saying the printer closed the camera socket usually means a wrong access code.
 
 ## If you set this up before 0.4.0
 

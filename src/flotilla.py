@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.4.2"
+# version = "0.5.0"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -20,11 +20,14 @@ import html
 import json
 import os
 import platform
+import re
 import socket
+import ssl
 import sys
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 
@@ -84,6 +87,7 @@ def printers_from_bundle() -> list[dict]:
             "name": p.name,
             "print_host": p.config_value("print_host") or "",
             "host_type": p.config_value("host_type") or "",
+            "model": p.config_value("printer_model") or "",
         })
     return dedupe(out)
 
@@ -108,7 +112,7 @@ def tiles(printers: list[dict], cfg: dict) -> list[dict]:
     out = []
     for p in printers:
         urls = [u] if (u := (cfg.get(p["name"]) or "").strip()) else candidate_urls(p["print_host"], p["host_type"])
-        out.append({"name": p["name"], "host": p["print_host"], "url": urls[0] if urls else "", "alts": urls[1:]})
+        out.append({"name": p["name"], "host": p["print_host"], "url": urls[0] if urls else "", "alts": urls[1:], "model": p.get("model", "")})
     # Camera tiles have no printer behind them: the URL doubles as the tile's id and the page never status-polls them (#20).
     out += [{"name": c["name"], "host": c["url"], "url": c["url"], "alts": [], "camera": True} for c in cams]
     return out
@@ -117,6 +121,7 @@ def tiles(printers: list[dict], cfg: dict) -> list[dict]:
 # --- logging: one JSON-lines file, flotilla.log in the plugin's storage dir -----------
 _LOG_MAX = 2_000_000  # bytes; rotate to flotilla.log.1
 _log_lock = threading.Lock()
+_BAMBU_CODE = re.compile(r"(bambu://)[^@\s\"]*@")  # access codes never reach the log; people post it in issues
 _names: dict[str, str] = {}       # host -> preset name
 _firmware: dict[str, str] = {}    # host -> firmware string, learned on first status
 
@@ -143,14 +148,16 @@ def log(event: str, host: str = "", level: str = "info", **fields) -> None:
             if p.exists() and p.stat().st_size > _LOG_MAX:
                 p.replace(p.with_suffix(".log.1"))
             with p.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
+                f.write(_BAMBU_CODE.sub(r"\1***@", json.dumps(rec, default=str)) + "\n")
     except Exception:
         pass  # logging must never break the plugin
 
 
 # --- Moonraker --------------------------------------------------------------------
 # ponytail: Moonraker and Elegoo SDCP. OctoPrint/PrusaLink get "unsupported".
-_QUERY = "/printer/objects/query?print_stats&display_status&extruder&heater_bed"
+# Klipper has no fixed chamber object; these are the usual names, and it answers {} for any it does not have.
+_CHAMBER = ("heater_generic chamber", "temperature_sensor chamber", "temperature_fan chamber")
+_QUERY = "/printer/objects/query?print_stats&display_status&extruder&heater_bed&" + "&".join(c.replace(" ", "%20") for c in _CHAMBER)
 _ACTIONS = {"pause": "/printer/print/pause", "resume": "/printer/print/resume",
             "cancel": "/printer/print/cancel", "estop": "/printer/emergency_stop"}
 
@@ -166,11 +173,13 @@ def summarize(result: dict) -> dict:
     st = result.get("status", {})
     ps, ds, ex, hb = (st.get(k, {}) for k in ("print_stats", "display_status", "extruder", "heater_bed"))
     prog = ds.get("progress") or 0
+    ch = next((st[c] for c in _CHAMBER if (st.get(c) or {}).get("temperature") is not None), None)
     dur = ps.get("print_duration") or 0
     return {"state": ps.get("state", "?"), "file": ps.get("filename", ""), "progress": round(prog * 100),
             "elapsed": int(dur), "remaining": int(dur / prog - dur) if prog > 0.01 else None,
             "nozzle": [round(ex.get("temperature", 0)), round(ex.get("target", 0))],
-            "bed": [round(hb.get("temperature", 0)), round(hb.get("target", 0))]}
+            "bed": [round(hb.get("temperature", 0)), round(hb.get("target", 0))],
+            "chamber": [round(ch["temperature"]), round(ch.get("target") or 0)] if ch else None}
 
 
 def moonraker(host: str, cmd: str) -> dict:
@@ -238,7 +247,8 @@ def summarize_sdcp(status: dict) -> dict:
             "progress": pi.get("Progress", 0), "elapsed": int(done),
             "remaining": int(total - done) if total > done else None,
             "nozzle": [round(status.get("TempOfNozzle", 0)), round(status.get("TempTargetNozzle", 0))],
-            "bed": [round(status.get("TempOfHotbed", 0)), round(status.get("TempTargetHotbed", 0))]}
+            "bed": [round(status.get("TempOfHotbed", 0)), round(status.get("TempTargetHotbed", 0))],
+            "chamber": [round(status["TempOfBox"]), round(status.get("TempTargetBox") or 0)] if status.get("TempOfBox") is not None else None}
 
 
 def sdcp_enable_video(host: str) -> None:
@@ -267,12 +277,50 @@ def sdcp_enable_video(host: str) -> None:
         log("video_enable_failed", host, level="warn", ms=int((time.time() - t0) * 1000), error=f"{e.__class__.__name__}: {e}")
 
 
+def bambu_read_frame(recv) -> bytes:
+    """One frame of the A1/P1 camera feed: a 16-byte header whose first 4 bytes are the little-endian payload size, then a JPEG.
+    recv(n) must return exactly n bytes."""
+    size = struct.unpack_from("<I", recv(16))[0]
+    if not 0 < size < 4_000_000:
+        raise ValueError(f"bad frame size {size}")
+    jpg = recv(size)
+    if not (jpg.startswith(b"\xff\xd8") and jpg.endswith(b"\xff\xd9")):
+        raise ValueError("frame is not a JPEG")
+    return jpg
+
+
+def bambu_frame(url: str, timeout: float = 5) -> bytes:
+    """One JPEG from a Bambu A1/P1 camera, url = bambu://ACCESS_CODE@PRINTER_IP (#24). TLS on port 6000 with a self-signed
+    cert, one 80-byte auth packet (user bblp, the access code as password), then frames. ponytail: a fresh connection per
+    frame, which is what the snapshot path wants; hold the socket open if a zoomed tile at one frame per 2s is not enough."""
+    u = urllib.parse.urlsplit(url)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((u.hostname, u.port or 6000), timeout=timeout) as raw, \
+            ctx.wrap_socket(raw, server_hostname=u.hostname) as s:
+        s.sendall(struct.pack("<IIII", 0x40, 0x3000, 0, 0) + b"bblp".ljust(32, b"\0")
+                  + urllib.parse.unquote(u.username or "").encode().ljust(32, b"\0"))
+
+        def recv(n: int) -> bytes:
+            buf = b""
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionError("printer closed the camera socket (wrong access code?)")
+                buf += chunk
+            return buf
+        return bambu_read_frame(recv)
+
+
 def snapshot(urls: list[str], timeout: float = 5) -> tuple[str, bytes]:
     """One JPEG from the first URL that yields one (MJPEG stream or plain JPEG): read until FFD8..FFD9, close.
     Idle tiles use this every few seconds instead of holding a stream open, so WebKit never decodes them (#7, #9)."""
     err: Exception = ValueError("no urls")
     for url in urls:
         try:
+            if url.startswith("bambu://"):
+                return url, bambu_frame(url, timeout)
             with urllib.request.urlopen(url, timeout=timeout) as r:
                 buf = b""
                 while len(buf) < 4_000_000:
@@ -387,6 +435,23 @@ body{margin:0;background:var(--orca-bg,#1b1b1b);color:var(--orca-fg,#eee);font:1
 .hud button{background:#333;color:#fff;border:1px solid #555;border-radius:6px;padding:6px 12px;cursor:pointer}
 .hud button:disabled{opacity:.4;cursor:default} .hud button.arm{background:#b33;border-color:#e55}
 .hud button.estop{border-color:#b33}
+.li{display:none} .tile.hidden{display:none!important} .bar.listing #w{display:none}
+.grid.list{grid-template-columns:repeat(auto-fill,minmax(min(100%,600px),1fr));gap:8px}
+.list .tile:not(.full){aspect-ratio:auto;display:flex;align-items:center;gap:14px;min-height:64px;padding:10px 14px;cursor:pointer;border-radius:10px;background:color-mix(in srgb,var(--orca-fg,#eee) 7%,transparent)}
+.list .tile:not(.full)::before,.list .tile:not(.full) :is(img,canvas,.cap,.st,.estop,[data-cmd=open]){display:none}
+.list .tile:not(.full) .li{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1.3fr) 136px;gap:14px;align-items:center;flex:1;min-width:0}
+.li>div{min-width:0} .li .cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.li .nm{font-size:16px;font-weight:600} .li .sub,.li .left,.li .job,.li .tp span{color:var(--orca-muted,#999);font-size:12px}
+.li .state{font-size:13px} .li .state[data-s=printing]{color:#3ba7e0} .li .state:is([data-s=paused],[data-s=pausing]){color:#d9932b} .li .state:is([data-s=error],[data-s=offline]){color:#e55}
+.li .top{display:flex;justify-content:space-between;align-items:baseline} .li .pct{font-size:16px;font-weight:600} .li .job{min-height:16px}
+.li progress{display:block;width:100%;height:6px;margin:4px 0;border:0;border-radius:3px;overflow:hidden;appearance:none;-webkit-appearance:none;background:rgba(128,128,128,.35)}
+.li progress::-webkit-progress-bar{background:rgba(128,128,128,.35)} .li progress::-webkit-progress-value{background:#3ba7e0}
+.li .tp div{white-space:nowrap;display:flex;justify-content:space-between;align-items:baseline;font-variant-numeric:tabular-nums} .li .tp div[hidden]{display:none}
+.list .tile:not(.full) .hud{display:block;position:static;padding:0;background:none;color:inherit;width:190px;flex:none}
+.list .tile:not(.full) .hud .row:not([hidden]){display:flex;gap:6px;justify-content:flex-end} .list .tile:not(.full) .q{width:100%;text-align:right;font-size:13px}
+.list .tile:not(.full) [data-cmd=cancel]{border-color:#e55}
+.li.cam :is(.prog,.tp),.list .tile:not(.full) .li.cam~.hud{display:none}
+@media(max-width:600px){.list .tile:not(.full){flex-wrap:wrap} .list .tile:not(.full) .li{flex-basis:100%} .list .tile:not(.full) .hud{width:100%}}
 """
 
 _JS = r"""
@@ -394,10 +459,13 @@ const q=document.getElementById('q'), w=document.getElementById('w');
 document.getElementById('log').onclick=()=>orca.postMessage({cmd:'openlog'});
 q.oninput=()=>{const s=q.value.toLowerCase();for(const t of document.querySelectorAll('.tile')){t.classList.toggle('hidden',!t.dataset.name.includes(s));if(typeof sync==='function')sync(t);}};
 w.oninput=()=>document.querySelector('.grid').style.setProperty('--w',w.value+'px');
+const send=m=>orca.postMessage(m);  // before the first start(): a bambu:// tile sends its snapshot request straight away
 const plog=(t,event,fields)=>orca.postMessage({cmd:'log',host:t.dataset.host,event,fields:fields||{}});
 const tiles=[...document.querySelectorAll('.tile')];
 const LIVE_FPS=10, SNAP_S=10, STALL_S=10, ACTIVE=new Set(['printing','paused','pausing','homing','stopping','heating','resuming']);
 const isElegoo=u=>(u||'').includes(':3031/video');
+// Bambu A1/P1 (#24): Python reads the camera's own frame feed, so these tiles only ever take the snapshot path.
+const isBambu=u=>(u||'').startsWith('bambu://');
 const bust=u=>u+(u.includes('?')?'&':'?')+'_r='+Date.now();
 const find=(b,x,y,from)=>{for(let i=from;i<b.length-1;i++)if(b[i]===x&&b[i+1]===y)return i;return -1;};
 function live(t){t.querySelector('img').dataset.live='1';if(t.classList.contains('dead')){t.classList.remove('dead');plog(t,'stream_recovered');}}
@@ -449,12 +517,13 @@ let fetchBlocked=false;
 const openStream=(t,snap)=>(fetchBlocked||t.dataset.mode==='img')?imgStart(t,snap):run(t,snap);
 // What a tile should be doing: off when scrolled away, filtered out or the tab is hidden; live when expanded or the printer is
 // busy (or its state is unknown); otherwise one snapshot every SNAP_S. Idle printers do not need video, but we keep tabs on them.
-let hidden=false;
-function want(t){if(!t.dataset.src||hidden||t._off||t.classList.contains('hidden'))return 'off';
+let hidden=false, list=false;
+function want(t){if(!t.dataset.src||hidden||t._off||t.classList.contains('hidden')||(list&&!t.classList.contains('full')))return 'off';
+  if(isBambu(t.dataset.src))return t.classList.contains('full')?'fast':'snap';
   if(t.classList.contains('full'))return 'live';const st=t.dataset.state;return st&&!ACTIVE.has(st)?'snap':'live';}
 function stop(t){clearTimeout(t._snapT);if(t._ac)t._ac.abort();t._ac=null;const img=t.querySelector('img');img.onerror=img.onload=null;img.removeAttribute('src');}
 function start(t){stop(t);t._sid=(t._sid||0)+1;const m=t.dataset.want=want(t);if(m==='off')return;
-  if(m==='snap'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,SNAP_S*1000);};snap();}else openStream(t,false);}
+  if(m==='snap'||m==='fast'){const snap=()=>{send({cmd:'snap',host:t.dataset.host,urls:t._urls});t._snapT=setTimeout(snap,(m==='fast'?2:SNAP_S)*1000);};snap();}else openStream(t,false);}
 const sync=t=>{if(want(t)!==t.dataset.want)start(t);};
 for(const t of tiles){const img=t.querySelector('img');t.dataset.src=img.dataset.src||'';t._alts=JSON.parse(img.dataset.alts||'[]');t._urls=[t.dataset.src,...t._alts];}
 const observer=new IntersectionObserver(es=>{for(const e of es){e.target._off=!e.isIntersecting;sync(e.target);}},{rootMargin:'200px'});tiles.forEach(t=>observer.observe(t));
@@ -468,18 +537,22 @@ try{const sv=JSON.parse(localStorage.getItem('retry')||'{}');if('on'in sv)ar.che
 function retryDead(){for(const t of tiles)if(t.classList.contains('dead')&&t.dataset.want==='live')start(t);}
 function schedule(){clearInterval(retryTimer);ai.disabled=!ar.checked;if(ar.checked)retryTimer=setInterval(retryDead,ai.value*1000);try{localStorage.setItem('retry',JSON.stringify({on:ar.checked,s:+ai.value}));}catch(e){}}
 ar.onchange=ai.onchange=schedule; schedule();
+// List mode: the same tiles laid out as rows, cameras off. The HUD's own buttons and confirm step sit at the end of each row.
+const vb=document.getElementById('view'), grid=document.querySelector('.grid');
+function setView(on){list=on;if(grid)grid.classList.toggle('list',on);document.querySelector('.bar').classList.toggle('listing',on);vb.textContent=on?'▦ Grid':'☰ List';}
+try{setView(localStorage.getItem('view')==='list');}catch(e){}
+vb.onclick=()=>{unfull();setView(!list);try{localStorage.setItem('view',list?'list':'grid');}catch(e){}tiles.forEach(t=>{t._stErr=0;sync(t);});pollAll();};
 tiles.forEach(start);
 window.onerror=(m,src,line)=>orca.postMessage({cmd:'log',event:'js_error',level:'error',fields:{message:String(m),line}});
 window.onunhandledrejection=e=>orca.postMessage({cmd:'log',event:'js_error',level:'error',fields:{message:'unhandled: '+String(e.reason&&e.reason.stack||e.reason)}});
 const unfull=()=>{document.querySelectorAll('.tile.full').forEach(t=>t.classList.remove('full'));if(typeof watch==='function')watch(null);tiles.forEach(sync);};
 const fmt=s=>s==null?'?':(s>=3600?Math.floor(s/3600)+'h':'')+Math.floor(s%3600/60)+'m';
 let timer=null, cur=null;
-const send=m=>orca.postMessage(m);
 function poll(){if(cur&&!cur.dataset.camera)send({cmd:'status',host:cur.dataset.host});}
 function watch(t){cur=t;clearInterval(timer);if(t){poll();timer=setInterval(poll,3000);}}
-// Every tile is polled every 10s so idle printers can drop to snapshots. ponytail: a printer that answers with an error (unsupported,
-// offline) is retried every 30th tick, 5 minutes, to keep status_failed out of the log.
-function pollAll(){for(const t of tiles){if(t===cur||t.dataset.camera)continue;if(t._stErr&&(++t._stErr%30))continue;send({cmd:'status',host:t.dataset.host});}}
+// Every tile is polled every 10s so idle printers can drop to snapshots. ponytail: a printer that keeps answering with an error (unsupported,
+// offline) is retried for a minute, then every 30th tick, 5 minutes, to keep status_failed out of the log.
+function pollAll(){for(const t of tiles){if(t===cur||t.dataset.camera)continue;if(t._stErr&&++t._stErr>6&&t._stErr%30)continue;send({cmd:'status',host:t.dataset.host});}}
 setInterval(pollAll,10000);pollAll();
 for(const t of document.querySelectorAll('.tile')){t.onclick=e=>{if(e.target.closest('.hud'))return;if(t.querySelector('.hud').dataset.state==='confirm'){disarm(t);return;}const was=t.classList.contains('full');unfull();if(!was){t.classList.add('full');watch(t);sync(t);}else watch(null);};}
 const QUESTION={pause:['Pause this print?','Yes, pause'],resume:['Resume this print?','Yes, resume'],cancel:['Cancel this print?','Yes, cancel'],estop:['Emergency stop?','Yes, stop']};
@@ -492,7 +565,13 @@ document.querySelectorAll('.hud .actions button').forEach(b=>b.onclick=()=>{cons
 document.querySelectorAll('.hud .yes').forEach(b=>b.onclick=()=>fire(b.closest('.tile'),b.dataset.cmd));
 document.querySelectorAll('.hud .no').forEach(b=>b.onclick=()=>disarm(b.closest('.tile')));
 document.onkeydown=e=>{if(e.key!=='Escape')return;const c=document.querySelector('.hud[data-state=confirm]');c?disarm(c.closest('.tile')):unfull();};
+const LABEL={standby:'Idle'}, cap=s=>LABEL[s]||s.charAt(0).toUpperCase()+s.slice(1);
+function row(t,s,label,d){const $=c=>t.querySelector('.li .'+c),st=$('state');st.dataset.s=s;st.textContent=label;
+  $('pct').textContent=d?d.progress+' %':'--';$('left').textContent=d&&d.remaining!=null&&ACTIVE.has(s)?fmt(d.remaining)+' left':'';
+  t.querySelector('progress').value=d?d.progress:0;$('job').textContent=$('job').title=d?d.file:'';
+  for(const k of ['nozzle','bed','chamber']){const v=d&&d[k];$(k).textContent=v?v[0]+'°'+(v[1]>0?' / '+v[1]+'°':''):'--';if(k==='chamber')$(k).parentElement.hidden=!v;}}
 function render(t,d){
+  row(t,d.state,cap(d.state),d);
   t.querySelector('.st').textContent=`${d.state}${d.file?' · '+d.file:''}${d.progress?' · '+d.progress+'%':''} · ${fmt(d.elapsed)}${d.remaining!=null?' / ~'+fmt(d.remaining)+' left':''} · nozzle ${d.nozzle[0]}/${d.nozzle[1]} · bed ${d.bed[0]}/${d.bed[1]}`;
   const printing=d.state==='printing', paused=d.state==='paused';
   const pr=t.querySelector('[data-cmd=pause],[data-cmd=resume]');
@@ -506,16 +585,34 @@ orca.onMessage(m=>{
     const cv=t.querySelector('canvas');createImageBitmap(new Blob([Uint8Array.from(atob(m.jpg),c=>c.charCodeAt(0))],{type:'image/jpeg'})).then(bm=>{
       if(cv.width!==bm.width||cv.height!==bm.height){cv.width=bm.width;cv.height=bm.height;}cv.getContext('2d').drawImage(bm,0,0);bm.close();live(t);}).catch(()=>{});return;}
   if(m.type==='frame_failed'){dead(t);return;}
+  // A refused command says nothing about whether the printer is reachable: show it, then ask for the real status.
+  if(m.type==='error'&&m.cmd!=='status'){const s=t.querySelector('.li .state');s.dataset.s='error';s.textContent=cap(m.cmd)+' failed';setTimeout(()=>send({cmd:'status',host:m.host}),3000);}
   if(m.type==='status'){t.dataset.state=m.data.state;t._stErr=0;render(t,m.data);sync(t);}
-  else if(m.type==='error'){t._stErr=t._stErr||1;t.querySelector('.st').textContent=m.message;t.querySelectorAll('[data-cmd=pause],[data-cmd=resume],[data-cmd=cancel]').forEach(b=>b.disabled=true);}
-  if(m.type==='done'){t.querySelector('.hud').dataset.state='idle';t.querySelectorAll('.hud button').forEach(b=>b.disabled=false);poll();}
-  if(m.type==='error'){t.querySelector('.hud').dataset.state='idle';t.querySelectorAll('[data-cmd=estop],[data-cmd=open],.no').forEach(b=>b.disabled=false);}
+  else if(m.type==='error'){if(m.cmd==='status'){t._stErr=t._stErr||1;
+    // One slow answer mid-print is not an outage: a printer seen before keeps its last reading until the third miss.
+    if(!t.dataset.state)row(t,'offline','Offline or unsupported');else if(t._stErr>2)row(t,'offline','Offline');}
+    t.querySelector('.st').textContent=m.message;t.querySelectorAll('[data-cmd=pause],[data-cmd=resume],[data-cmd=cancel]').forEach(b=>b.disabled=true);}
+  if(m.type==='done'){t.querySelector('.hud').dataset.state='idle';t.querySelectorAll('.hud button').forEach(b=>b.disabled=false);send({cmd:'status',host:m.host});}
+  if(m.type==='error'){t.querySelector('.hud').dataset.state='idle';t.querySelectorAll('[data-cmd=estop],[data-cmd=open],.yes,.no').forEach(b=>b.disabled=false);}
 });
 """
 
 
 _PRINT_BUTTONS = ("<button data-cmd='pause' data-confirm='1' disabled>⏸ Pause</button><button data-cmd='cancel' data-confirm='1' disabled>⏹ Cancel</button>"
                   "<button class='estop' data-cmd='estop' data-confirm='1'>⚠ E-Stop</button>")
+
+
+def _row_html(t: dict) -> str:
+    """The list-mode half of a tile; CSS shows it only when the grid is in list mode."""
+    model = t.get("model") or ""
+    if model.lower() in t["name"].lower():
+        model = ""
+    sub = html.escape("camera" if t.get("camera") else " · ".join(x for x in (model, t["host"]) if x))  # never a camera URL: it can hold an access code
+    temps = "".join(f"<div{' hidden' if k == 'chamber' else ''}><span>{k.capitalize()}</span><b class='{k}'>--</b></div>" for k in ("nozzle", "bed", "chamber"))
+    return (f"<div class='li{' cam' if t.get('camera') else ''}'><div><div class='nm cut'>{html.escape(t['name'])}</div><div class='state cut'>{'Camera only' if t.get('camera') else 'Connecting…'}</div>"
+            f"<div class='sub cut' title='{sub}'>{sub}</div></div>"
+            f"<div class='prog'><div class='top'><span class='pct'>--</span><span class='left'></span></div><progress max='100' value='0'></progress><div class='job cut'></div></div>"
+            f"<div class='tp'>{temps}</div></div>")
 
 
 def page_html(items: list[dict]) -> str:
@@ -525,13 +622,15 @@ def page_html(items: list[dict]) -> str:
         body = "".join(
             f"<div class='tile{'' if t['url'] else ' dead'}' data-name='{html.escape(t['name'].lower())}' data-host='{html.escape(t['host'])}'{" data-camera='1'" if t.get('camera') else ''}>"
             f"<img data-src='{html.escape(t['url'])}' data-alts='{html.escape(json.dumps(t.get('alts', [])))}' alt=''><canvas></canvas><div class='cap'>{html.escape(t['name'])}</div>"
+            f"{_row_html(t)}"
             f"<div class='hud' data-state='idle'><span class='st'>{html.escape(t['name'])} · {'camera only' if t.get('camera') else 'connecting…'}</span>"
-            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}<button data-cmd='open'>↗ Open in browser</button></div>"
+            f"<div class='row actions'>{'' if t.get('camera') else _PRINT_BUTTONS}{'' if t['url'].startswith('bambu://') else "<button data-cmd='open'>↗ Open in browser</button>"}</div>"
             f"<div class='row confirm' hidden><span class='q'></span><button class='yes'></button><button class='no'>No</button></div></div></div>"
             for t in items)
         body = f"<div class='grid'>{body}</div>"
     return (f"<!doctype html><html><head><meta charset='utf-8'><style>{_CSS}</style></head><body>"
             f"<div class='bar'><input id='q' placeholder='Search printers…'>"
+            f"<button id='view' title='Switch between camera grid and list'>☰ List</button>"
             f"<input id='w' type='range' min='200' max='800' value='340' style='max-width:160px'>"
             f"<label class='retry'><input id='ar' type='checkbox' checked> Auto-retry</label>"
             f"<select id='ai'><option value='1'>1 second</option><option value='5'>5 seconds</option><option value='10'>10 seconds</option>"
@@ -589,7 +688,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.4.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.5.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):
@@ -644,7 +743,7 @@ if orca is not None:
                     try:
                         self.post_message(control(host, cmd))
                     except Exception as e:
-                        self.post_message({"type": "error", "host": host, "message": f"unsupported or offline ({e.__class__.__name__})"})
+                        self.post_message({"type": "error", "host": host, "cmd": cmd, "message": f"unsupported or offline ({e.__class__.__name__})"})
                     finally:
                         if cmd == "status":
                             _status_busy.discard(host)
