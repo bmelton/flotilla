@@ -35,6 +35,9 @@ class Urls(unittest.TestCase):
         self.assertIn("createImageBitmap", page)  # #9: canvas path, no multipart <img> port leak
         self.assertNotIn("<img src=", page)  # JS decides when a tile opens its stream
 
+    def test_send_defined_before_first_start(self):  # a bambu:// tile calls send() inside start(); the other order killed the page script
+        self.assertLess(f._JS.index("const send="), f._JS.index("tiles.forEach(start)"))
+
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_js_parses(self):
         p = pathlib.Path(tempfile.mkdtemp()) / "page.js"
@@ -54,6 +57,13 @@ class Printers(unittest.TestCase):
             self.assertIn(needle, page)
         self.assertIn("Q2", f.config_html(d))
 
+    def test_list_row(self):  # #4
+        row = f._row_html({"name": "Big <one>", "host": "sv08.lan", "model": "Sovol SV08"})
+        self.assertIn("Sovol SV08 · sv08.lan", row)
+        self.assertIn("Big &lt;one&gt;", row)
+        cam = f._row_html({"name": "A1", "host": "bambu://SECRET@1.2.3.4", "camera": True})
+        self.assertNotIn("SECRET", cam)
+
 
 class Status(unittest.TestCase):
     def test_moonraker(self):
@@ -62,12 +72,18 @@ class Status(unittest.TestCase):
                                      "heater_bed": {"temperature": 59.6, "target": 60}}})
         self.assertEqual((sm["progress"], sm["remaining"], sm["nozzle"]), (25, 1800, [210, 210]))
         self.assertIsNone(f.summarize({"status": {}})["remaining"])
+        self.assertIsNone(sm["chamber"])
+        ch = f.summarize({"status": {"heater_generic chamber": {}, "temperature_sensor chamber": {"temperature": 41.6}}})
+        self.assertEqual(ch["chamber"], [42, 0])
+        self.assertNotIn(" ", f._QUERY)
 
     def test_sdcp(self):
         ss = f.summarize_sdcp({"PrintInfo": {"Status": 13, "CurrentTicks": 2615.4, "TotalTicks": 10314, "Filename": "x.gcode", "Progress": 20},
                                "TempOfNozzle": 234.85, "TempTargetNozzle": 235, "TempOfHotbed": 80.1, "TempTargetHotbed": 80})
         self.assertEqual((ss["state"], ss["remaining"], ss["nozzle"]), ("printing", 7698, [235, 235]))
         self.assertEqual(f.summarize_sdcp({"PrintInfo": {"Status": 6}})["state"], "paused")
+        self.assertIsNone(ss["chamber"])
+        self.assertEqual(f.summarize_sdcp({"TempOfBox": 38.7, "TempTargetBox": 0})["chamber"], [39, 0])
 
 
 class Log(unittest.TestCase):
@@ -111,7 +127,7 @@ class Cameras(unittest.TestCase):
     def test_old_config_gives_the_same_tiles(self):  # a 0.3.2 config has no _cameras key
         printers = [{"name": "Q2", "print_host": "b", "host_type": ""}]
         self.assertEqual(f.tiles(printers, {"Q2": "http://relay/x"}),
-                         [{"name": "Q2", "host": "b", "url": "http://relay/x", "alts": []}])
+                         [{"name": "Q2", "host": "b", "url": "http://relay/x", "alts": [], "model": ""}])
 
     def test_extra_cameras(self):  # #19, #20
         cfg = {f._CAMERAS: f"X2D = {self.RELAY}\n\nno url here\n = http://nameless/\n"}

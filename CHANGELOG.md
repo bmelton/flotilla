@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+- List mode: a List/Grid button swaps the camera grid for one row per printer with model, host, state, progress, time left, job name, nozzle/bed/chamber temperatures, and Pause/Cancel. Cameras are off in the list; click a row for the fullscreen view. The choice is remembered (#4)
+- A printer that misses a status poll is retried every 10s for a minute before backing off to every 5 minutes
+- Fixed: a `bambu://` camera stopped the page script during load, which broke status, snapshots and controls for every tile (0.4.3)
+- Fixed: after a printer refused a command, the confirm button stayed disabled
+
 ## 0.4.3
 - Bambu A1 and P1 cameras without a relay: an Extra cameras line `Name = bambu://ACCESS_CODE@PRINTER_IP` reads JPEG frames from the printer's port 6000 feed. Snapshot path only: every 10s in the grid, every 2s zoomed. Access codes are masked in the log. Untested on real hardware (#24)
 

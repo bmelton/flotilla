@@ -16,6 +16,7 @@ Download `src/flotilla.py`, then in OrcaSlicer: Plugins → **Install local plug
 ## Features
 
 - One tile per printer preset that has a `print_host` (deduped by host). Search box and tile-size slider.
+- **List** swaps the camera grid for one row per printer: model, host, state, progress, job, temperatures, and Pause/Cancel. Cameras are off in the list; click a row for the fullscreen view.
 - Click a tile to fill the tab. The HUD shows state, file, progress, time, and temperatures, with Pause/Resume, Cancel, E-Stop (each behind a confirm), and Open in browser.
 - Supported control protocols, auto-detected per host: **Moonraker** (Klipper: Sovol, Qidi, Mainsail/Fluidd setups) and **Elegoo SDCP** (Centauri Carbon). Others get camera only.
 - Camera URL is guessed from `host_type` (`/webcam/?action=stream` for Moonraker and OctoPrint, `:3031/video` for Elegoo, `/webcam/snapshot` for PrusaLink) and can be overridden per printer in the plugin's config page. Bambu A1 and P1 cameras are read directly: add `Name = bambu://ACCESS_CODE@PRINTER_IP` under **Extra cameras**. X-series Bambu printers have no HTTP stream; point a [go2rtc](https://github.com/AlexxIT/go2rtc) relay at them and add its MJPEG URL under **Extra cameras** on the config page (`Name = URL`, one per line). See [docs/bambu.md](docs/bambu.md).
