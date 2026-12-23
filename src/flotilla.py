@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.5.0"
+# version = "0.5.1"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -458,7 +458,10 @@ _JS = r"""
 const q=document.getElementById('q'), w=document.getElementById('w');
 document.getElementById('log').onclick=()=>orca.postMessage({cmd:'openlog'});
 q.oninput=()=>{const s=q.value.toLowerCase();for(const t of document.querySelectorAll('.tile')){t.classList.toggle('hidden',!t.dataset.name.includes(s));if(typeof sync==='function')sync(t);}};
-w.oninput=()=>document.querySelector('.grid').style.setProperty('--w',w.value+'px');
+// Orca keeps localStorage across restarts, but every plugin page shares it, hence the prefix.
+const setW=()=>document.querySelector('.grid')?.style.setProperty('--w',w.value+'px');
+try{const v=+localStorage.getItem('flotilla.w');if(v)w.value=v;}catch(e){} setW();
+w.oninput=()=>{setW();try{localStorage.setItem('flotilla.w',w.value);}catch(e){}};
 const send=m=>orca.postMessage(m);  // before the first start(): a bambu:// tile sends its snapshot request straight away
 const plog=(t,event,fields)=>orca.postMessage({cmd:'log',host:t.dataset.host,event,fields:fields||{}});
 const tiles=[...document.querySelectorAll('.tile')];
@@ -688,7 +691,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.5.0", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.5.1", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):
