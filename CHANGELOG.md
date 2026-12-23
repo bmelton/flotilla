@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.2
+- List mode can flow right instead of down: rows fill top to bottom, then start a new column, and the list scrolls sideways. The choice is remembered
+
 ## 0.5.1
 - The tile size slider is remembered across Orca restarts, like the List/Grid choice and the retry settings (#29)
 

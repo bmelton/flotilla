@@ -5,7 +5,7 @@
 # name = "Flotilla"
 # description = "Watchtower-style camera grid for every printer OrcaSlicer knows about."
 # author = "Barry Melton"
-# version = "0.5.1"
+# version = "0.5.2"
 # license = "MIT"
 # ///
 """Flotilla tab: one tile per printer host, each an <img> on the printer's MJPEG stream.
@@ -435,7 +435,7 @@ body{margin:0;background:var(--orca-bg,#1b1b1b);color:var(--orca-fg,#eee);font:1
 .hud button{background:#333;color:#fff;border:1px solid #555;border-radius:6px;padding:6px 12px;cursor:pointer}
 .hud button:disabled{opacity:.4;cursor:default} .hud button.arm{background:#b33;border-color:#e55}
 .hud button.estop{border-color:#b33}
-.li{display:none} .tile.hidden{display:none!important} .bar.listing #w{display:none}
+.li{display:none} .tile.hidden{display:none!important} .bar.listing #w,.bar:not(.listing) #flow{display:none}
 .grid.list{grid-template-columns:repeat(auto-fill,minmax(min(100%,600px),1fr));gap:8px}
 .list .tile:not(.full){aspect-ratio:auto;display:flex;align-items:center;gap:14px;min-height:64px;padding:10px 14px;cursor:pointer;border-radius:10px;background:color-mix(in srgb,var(--orca-fg,#eee) 7%,transparent)}
 .list .tile:not(.full)::before,.list .tile:not(.full) :is(img,canvas,.cap,.st,.estop,[data-cmd=open]){display:none}
@@ -450,6 +450,8 @@ body{margin:0;background:var(--orca-bg,#1b1b1b);color:var(--orca-fg,#eee);font:1
 .list .tile:not(.full) .hud{display:block;position:static;padding:0;background:none;color:inherit;width:190px;flex:none}
 .list .tile:not(.full) .hud .row:not([hidden]){display:flex;gap:6px;justify-content:flex-end} .list .tile:not(.full) .q{width:100%;text-align:right;font-size:13px}
 .list .tile:not(.full) [data-cmd=cancel]{border-color:#e55}
+.list.across{flex:1;min-height:0;display:flex;flex-flow:column wrap;overflow-x:auto} body:has(.list.across){display:flex;flex-direction:column;height:100vh}
+.list.across .tile:not(.full){flex:none;box-sizing:border-box;min-width:min(100%,600px);contain:inline-size}
 .li.cam :is(.prog,.tp),.list .tile:not(.full) .li.cam~.hud{display:none}
 @media(max-width:600px){.list .tile:not(.full){flex-wrap:wrap} .list .tile:not(.full) .li{flex-basis:100%} .list .tile:not(.full) .hud{width:100%}}
 """
@@ -545,6 +547,13 @@ const vb=document.getElementById('view'), grid=document.querySelector('.grid');
 function setView(on){list=on;if(grid)grid.classList.toggle('list',on);document.querySelector('.bar').classList.toggle('listing',on);vb.textContent=on?'▦ Grid':'☰ List';}
 try{setView(localStorage.getItem('view')==='list');}catch(e){}
 vb.onclick=()=>{unfull();setView(!list);try{localStorage.setItem('view',list?'list':'grid');}catch(e){}tiles.forEach(t=>{t._stErr=0;sync(t);});pollAll();};
+// List flow: across then down (default), or down then across, scrolling right.
+const fb=document.getElementById('flow');
+function setFlow(on){if(grid)grid.classList.toggle('across',on);fb.textContent=on?'↓ Flow down':'→ Flow right';}
+try{setFlow(localStorage.getItem('flotilla.flow')==='right');}catch(e){}
+fb.onclick=()=>{const on=!grid?.classList.contains('across');setFlow(on);try{localStorage.setItem('flotilla.flow',on?'right':'down');}catch(e){}};
+// A plain mouse wheel only scrolls vertically, so turn it sideways when the list flows right.
+grid?.addEventListener('wheel',e=>{if(list&&!document.querySelector('.tile.full')&&grid.classList.contains('across')&&!e.shiftKey&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){grid.scrollLeft+=e.deltaY*(e.deltaMode?16:1);e.preventDefault();}},{passive:false});
 tiles.forEach(start);
 window.onerror=(m,src,line)=>orca.postMessage({cmd:'log',event:'js_error',level:'error',fields:{message:String(m),line}});
 window.onunhandledrejection=e=>orca.postMessage({cmd:'log',event:'js_error',level:'error',fields:{message:'unhandled: '+String(e.reason&&e.reason.stack||e.reason)}});
@@ -634,6 +643,7 @@ def page_html(items: list[dict]) -> str:
     return (f"<!doctype html><html><head><meta charset='utf-8'><style>{_CSS}</style></head><body>"
             f"<div class='bar'><input id='q' placeholder='Search printers…'>"
             f"<button id='view' title='Switch between camera grid and list'>☰ List</button>"
+            f"<button id='flow' title='Switch between a list that scrolls down and one that scrolls right'>→ Flow right</button>"
             f"<input id='w' type='range' min='200' max='800' value='340' style='max-width:160px'>"
             f"<label class='retry'><input id='ar' type='checkbox' checked> Auto-retry</label>"
             f"<select id='ai'><option value='1'>1 second</option><option value='5'>5 seconds</option><option value='10'>10 seconds</option>"
@@ -691,7 +701,7 @@ if orca is not None:
                     bundle = printers_from_bundle()
                 except Exception:
                     bundle = []
-                log("plugin_loaded", plugin_version="0.5.1", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
+                log("plugin_loaded", plugin_version="0.5.2", python=sys.version.split()[0], platform=f"{sys.platform} {platform.machine()}",
                     printers=[{"name": p["name"], "host": p["print_host"], "host_type": p["host_type"]} for p in bundle])
 
             def has_config_ui(self):
